@@ -1,0 +1,72 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Default Deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helpers ---
+    function isSignedIn() { return request.auth != null; }
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
+    function isValidId(id) { return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$'); }
+    
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+
+    function isValidUser(data) {
+      return data.keys().hasAll(['id', 'name', 'email', 'role', 'onboarded']) &&
+             data.keys().size() >= 5 && data.keys().size() <= 11 && // 5 req + optional fields
+             data.id is string && data.id.size() <= 128 &&
+             data.name is string && data.name.size() <= 100 &&
+             data.email is string && data.email.size() <= 100 &&
+             data.role in ['patient', 'doctor'] &&
+             data.onboarded is bool;
+    }
+
+    function isValidRecord(data) {
+      return data.keys().hasAll(['patientId', 'fileURL', 'fileName', 'type', 'createdAt']) &&
+             data.keys().size() == 5 &&
+             data.patientId is string && data.patientId.size() <= 128 &&
+             data.fileURL is string && data.fileURL.size() <= 1000 &&
+             data.fileName is string && data.fileName.size() <= 255 &&
+             data.type in ['prescription', 'report'] &&
+             (data.createdAt == request.time || data.createdAt != null);
+    }
+
+    function isPatientSharing(patientId) {
+      return get(/databases/$(database)/documents/users/$(patientId)).data.sharingEnabled == true;
+    }
+
+    // --- Rules ---
+
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if false; // Profiles shouldn't be listed
+      
+      allow create: if isOwner(userId) && isValidUser(incoming()) && incoming().onboarded == false;
+      
+      allow update: if isOwner(userId) && isValidUser(incoming()) && (
+        (existing().onboarded == false && incoming().onboarded == true) ||
+        (incoming().diff(existing()).affectedKeys().hasOnly(['name', 'address', 'age', 'gender', 'bloodGroup', 'sharingEnabled', 'degree']))
+      );
+    }
+
+    match /records/{recordId} {
+      allow get: if isSignedIn() && (
+        isOwner(resource.data.patientId) || 
+        isPatientSharing(resource.data.patientId)
+      );
+      
+      allow list: if isSignedIn() && (
+        isOwner(resource.data.patientId) || 
+        // Note: isPatientSharing(resource.data.patientId) in list is expensive and discouraged
+        // but for doctor search it might be needed.
+        isPatientSharing(resource.data.patientId)
+      );
+
+      allow create: if isSignedIn() && isOwner(incoming().patientId) && isValidRecord(incoming());
+      allow delete: if isSignedIn() && isOwner(existing().patientId);
+    }
+  }
+}
